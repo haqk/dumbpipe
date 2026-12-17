@@ -176,21 +176,30 @@ now contain the response.
 
 ## Custom relays
 
-By default, dumbpipe uses the relay servers run by n0. You can run your own
+By default, dumbpipe uses the relay servers run by n0, and publishes and looks
+up endpoint addresses at n0's DNS service. You can run your own
 [iroh-relay](https://crates.io/crates/iroh-relay) and point dumbpipe at it with
 `--relay`. The flag works with every subcommand and can be repeated. When it is
-given, dumbpipe uses only the listed relays and never contacts the n0 relays.
-It still publishes and looks up endpoint addresses at n0's DNS service,
-`dns.iroh.link`.
+given, dumbpipe uses only the listed relays and contacts no n0 server: it
+neither publishes nor looks up addresses.
 
 ```
 dumbpipe listen-tcp --host localhost:22 --relay https://relay.example.com
 dumbpipe connect-tcp --addr 127.0.0.1:2222 --relay https://relay.example.com <ticket>
 ```
 
-Give both sides the same `--relay`. The ticket carries the listener's relay URL,
-and the connecting side reaches the listener through that relay when no direct
-path works.
+Give both sides the same `--relay`. With no address lookup, the connecting side
+reaches the listener only through what its ticket holds: the listener's relay
+URL, and its direct addresses when the ticket came from `listen`.
+
+`generate-ticket` also takes `--relay` and puts those relays in the ticket
+beside the endpoint id. With a fixed secret key, this gives a ticket that stays
+valid across listener restarts:
+
+```
+IROH_SECRET=<key> dumbpipe generate-ticket --relay https://relay.example.com
+IROH_SECRET=<key> dumbpipe listen-tcp --host localhost:22 --relay https://relay.example.com
+```
 
 `--disable-relays` turns relays off. Endpoints then connect only over direct
 addresses, so both sides must be able to reach each other on the network.

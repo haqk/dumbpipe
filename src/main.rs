@@ -55,7 +55,7 @@ pub enum Commands {
     ///
     /// This command only really makes sense when you are providing dumbpipe with a
     /// secret key.
-    GenerateTicket,
+    GenerateTicket(GenerateTicketArgs),
 
     /// Listen on an endpoint and forward stdin/stdout to the first incoming
     /// bidi stream.
@@ -139,7 +139,10 @@ pub struct CommonArgs {
 
     /// A relay server to use instead of the default n0 relays.
     ///
-    /// Can be repeated to use multiple relay servers.
+    /// With it, dumbpipe contacts no n0 server: it neither publishes nor looks
+    /// up addresses at the n0 dns server, so connect needs a ticket holding the
+    /// listener's addresses or relay. Can be repeated to use multiple relay
+    /// servers.
     #[clap(long = "relay", value_name = "URL")]
     pub relays: Vec<RelayUrl>,
 
@@ -173,6 +176,16 @@ fn parse_alpn(alpn: &str) -> Result<Vec<u8>> {
     } else {
         hex::decode(alpn).anyerr()?
     })
+}
+
+#[derive(Parser, Debug)]
+pub struct GenerateTicketArgs {
+    /// A relay server to put in the ticket, which connecting sides dial to
+    /// reach the listener.
+    ///
+    /// Give the listener the same `--relay`. Can be repeated.
+    #[clap(long = "relay", value_name = "URL")]
+    pub relays: Vec<RelayUrl>,
 }
 
 #[derive(Parser, Debug)]
@@ -321,39 +334,38 @@ async fn create_endpoint(
     common: &CommonArgs,
     alpns: Vec<Vec<u8>>,
 ) -> Result<Endpoint> {
-    // use default relays and other n0 default infrastructure
-    let mut builder = Endpoint::builder(presets::N0)
-        .secret_key(secret_key)
-        .alpns(alpns);
-    if let Some(addr) = common.ipv4_addr {
-        builder = builder.bind_addr(addr)?;
-    }
-    if let Some(addr) = common.ipv6_addr {
-        builder = builder.bind_addr(addr)?;
-    }
-
-    match (common.disable_relays, !common.relays.is_empty()) {
+    let mut builder = match (common.disable_relays, !common.relays.is_empty()) {
         (true, true) => {
             // relays are disabled, but the user also added relay URLs
             bail_any!("`--disable-relays` flag used, but additional relay urls were added using the `--relay` flag.\nMust use one or the other.");
         }
         (true, false) => {
-            // relays usage is disabled
-            builder = builder.relay_mode(RelayMode::Disabled)
+            // relays usage is disabled, the other n0 defaults stay
+            Endpoint::builder(presets::N0).relay_mode(RelayMode::Disabled)
         }
         (false, true) => {
-            // user added custom relays
+            // user added custom relays: use only those, and no n0 service, so
+            // nothing is published to or looked up at the n0 dns server
             let relay_map = common
                 .relays
                 .iter()
                 .cloned()
                 .map(RelayConfig::from)
                 .collect::<RelayMap>();
-            builder = builder.relay_mode(RelayMode::Custom(relay_map));
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(relay_map))
         }
         (false, false) => {
-            // no flags used, use default relays added in the N0 preset
+            // no flags used, use the default relays and other n0 default infrastructure
+            Endpoint::builder(presets::N0)
         }
+    }
+    .secret_key(secret_key)
+    .alpns(alpns);
+    if let Some(addr) = common.ipv4_addr {
+        builder = builder.bind_addr(addr)?;
+    }
+    if let Some(addr) = common.ipv6_addr {
+        builder = builder.bind_addr(addr)?;
     }
     let endpoint = builder.bind().await.anyerr()?;
     Ok(endpoint)
@@ -925,10 +937,13 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
     Ok(())
 }
 
-async fn generate_ticket() -> Result<()> {
+async fn generate_ticket(args: GenerateTicketArgs) -> Result<()> {
     let secret_key = get_or_create_secret()?;
     let public_key = secret_key.public();
-    let addr = EndpointAddr::new(public_key);
+    let mut addr = EndpointAddr::new(public_key);
+    for relay_url in args.relays {
+        addr = addr.with_relay_url(relay_url);
+    }
     let ticket = EndpointTicket::new(addr);
     println!("{}", ticket);
     Ok(())
@@ -942,7 +957,7 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     let res = match args.command {
-        Commands::GenerateTicket => generate_ticket().await,
+        Commands::GenerateTicket(args) => generate_ticket(args).await,
         Commands::Listen(args) => listen_stdio(args).await,
         Commands::ListenTcp(args) => listen_tcp(args).await,
         Commands::Connect(args) => connect_stdio(args).await,

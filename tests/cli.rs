@@ -455,6 +455,175 @@ fn disable_relays_flag_connects_directly() {
     assert!(String::from_utf8_lossy(&listen_stdout).contains("hello from connect"));
 }
 
+/// A random secret key, hex encoded as `IROH_SECRET` takes it.
+fn random_secret() -> (iroh::SecretKey, String) {
+    let secret = iroh::SecretKey::generate();
+    let hex = data_encoding::HEXLOWER.encode(&secret.to_bytes());
+    (secret, hex)
+}
+
+/// Run `dumbpipe generate-ticket` with the given secret and extra args, and parse its ticket.
+fn generate_ticket(secret: &str, args: &[&str]) -> EndpointTicket {
+    let output = duct::cmd(dumbpipe_bin(), ["generate-ticket"].iter().chain(args))
+        .env_remove("RUST_LOG") // disable tracing
+        .env("IROH_SECRET", secret)
+        .stderr_null()
+        .stdout_capture()
+        .run()
+        .unwrap();
+    let ticket = String::from_utf8(output.stdout).unwrap();
+    EndpointTicket::from_str(ticket.trim()).unwrap()
+}
+
+/// With `--relay`, generate-ticket puts the relay beside the id; without it,
+/// the ticket holds the id alone.
+#[test]
+fn generate_ticket_relay_flag_puts_relay_in_ticket() {
+    let relay = LocalRelay::spawn();
+    let (secret, secret_hex) = random_secret();
+
+    let ticket = generate_ticket(&secret_hex, &["--relay", &relay.url.to_string()]);
+    let addr = ticket.endpoint_addr();
+    assert_eq!(addr.id, secret.public());
+    let relay_urls: Vec<_> = addr.relay_urls().collect();
+    assert_eq!(relay_urls, vec![&relay.url]);
+    assert_eq!(addr.ip_addrs().count(), 0);
+
+    let ticket = generate_ticket(&secret_hex, &[]);
+    let addr = ticket.endpoint_addr();
+    assert_eq!(addr.id, secret.public());
+    assert_eq!(addr.relay_urls().count(), 0);
+    assert_eq!(addr.ip_addrs().count(), 0);
+}
+
+/// generate-ticket refuses an empty relay URL, as the other subcommands do.
+#[test]
+fn generate_ticket_rejects_empty_relay() {
+    let (_secret, secret_hex) = random_secret();
+    let output = duct::cmd(dumbpipe_bin(), ["generate-ticket", "--relay", ""])
+        .env_remove("RUST_LOG") // disable tracing
+        .env("IROH_SECRET", &secret_hex)
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr:\n{stderr}");
+    assert!(stderr.contains("--relay"), "stderr:\n{stderr}");
+    assert!(output.stdout.is_empty());
+}
+
+/// A ticket from generate-ticket with `--relay` reaches a listen-tcp started
+/// with the same secret and relay, and bytes pass both ways.
+#[test]
+fn generated_ticket_reaches_listen_tcp_through_relay() {
+    let relay = LocalRelay::spawn();
+    let relay_url = relay.url.to_string();
+    let (_secret, secret_hex) = random_secret();
+
+    // a tcp server that reads the client's bytes, answers and closes
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = server.local_addr().unwrap().to_string();
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _addr) = server.accept().unwrap();
+        let mut got = [0u8; b"hello from tcp client".len()];
+        stream.read_exact(&mut got).unwrap();
+        stream.write_all(b"hello from tcp server").unwrap();
+        got
+    });
+
+    let mut listen_tcp = duct::cmd(
+        dumbpipe_bin(),
+        ["listen-tcp", "--host", &server_addr, "--relay", &relay_url],
+    )
+    .env_remove("RUST_LOG") // disable tracing
+    .env("IROH_SECRET", &secret_hex)
+    .stderr_to_stdout() //
+    .reader()
+    .unwrap();
+    // listen-tcp prints its ticket once it is online
+    let (header, _ticket) = read_listen_ticket(&mut listen_tcp);
+    assert!(
+        !header.contains("Failed to connect to the home relay"),
+        "listen-tcp did not connect to the local relay:\n{header}"
+    );
+
+    let ticket = generate_ticket(&secret_hex, &["--relay", &relay_url]);
+    let host_port = format!("127.0.0.1:{}", random_port());
+    let _connect_tcp = duct::cmd(
+        dumbpipe_bin(),
+        [
+            "connect-tcp",
+            "--addr",
+            &host_port,
+            "--relay",
+            &relay_url,
+            &ticket.to_string(),
+        ],
+    )
+    .env_remove("RUST_LOG") // disable tracing
+    .stderr_to_stdout() //
+    .reader()
+    .unwrap();
+
+    // connect-tcp binds its port at start; retry until it is up
+    let mut conn = (0..100)
+        .find_map(|_| {
+            TcpStream::connect(&host_port)
+                .inspect_err(|_| std::thread::sleep(Duration::from_millis(100)))
+                .ok()
+        })
+        .expect("connect-tcp did not bind its port");
+    conn.write_all(b"hello from tcp client").unwrap();
+    conn.flush().unwrap();
+    let mut buf = Vec::new();
+    conn.read_to_end(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello from tcp server");
+    assert_eq!(&server_thread.join().unwrap(), b"hello from tcp client");
+
+    // both endpoints connected to the local relay
+    assert!(
+        relay.accepts() >= 2,
+        "expected both endpoints to connect to the local relay, got {} accepts",
+        relay.accepts()
+    );
+}
+
+/// With `--relay`, connect looks up no address: an id-only ticket finds no
+/// path to a listener that is online on the same relay.
+#[test]
+fn relay_flag_does_no_address_lookup() {
+    let relay = LocalRelay::spawn();
+    let relay_url = relay.url.to_string();
+    let (_secret, secret_hex) = random_secret();
+
+    let mut listen = duct::cmd(dumbpipe_bin(), ["listen", "--relay", &relay_url])
+        .env_remove("RUST_LOG") // disable tracing
+        .env("IROH_SECRET", &secret_hex)
+        .stdin_bytes(b"hello from listen\n")
+        .stderr_to_stdout() //
+        .reader()
+        .unwrap();
+    let (_header, _ticket) = read_listen_ticket(&mut listen);
+
+    let id_only = generate_ticket(&secret_hex, &[]);
+    let connect = duct::cmd(
+        dumbpipe_bin(),
+        ["connect", "--relay", &relay_url, &id_only.to_string()],
+    )
+    .env_remove("RUST_LOG") // disable tracing
+    .stdin_bytes(b"hello from connect\n")
+    .stdout_capture()
+    .stderr_capture()
+    .unchecked()
+    .run()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&connect.stderr);
+    assert!(!connect.status.success(), "stderr:\n{stderr}");
+    assert!(connect.stdout.is_empty());
+}
+
 /// Integration test for Unix-domain socket tunneling.
 ///
 /// Validates end-to-end operation between `listen-unix` and `connect-unix`:
