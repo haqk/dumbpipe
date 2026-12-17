@@ -3,8 +3,8 @@ use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     str::FromStr,
-    sync::{Arc, Barrier},
-    time::Duration,
+    sync::{mpsc, Arc, Barrier},
+    time::{Duration, Instant},
 };
 
 use dumbpipe::EndpointTicket;
@@ -622,6 +622,122 @@ fn relay_flag_does_no_address_lookup() {
     let stderr = String::from_utf8_lossy(&connect.stderr);
     assert!(!connect.status.success(), "stderr:\n{stderr}");
     assert!(connect.stdout.is_empty());
+}
+
+/// Read a process's output on a thread, sending each line to the returned channel.
+///
+/// The thread ends at end of output, so killing the process ends it.
+fn read_lines_on_thread(reader: Arc<duct::ReaderHandle>) -> mpsc::Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || loop {
+        let line = read_ascii_lines(1, &mut &*reader).unwrap_or_default();
+        if line.is_empty()
+            || sender
+                .send(String::from_utf8_lossy(&line).into_owned())
+                .is_err()
+        {
+            break;
+        }
+    });
+    receiver
+}
+
+/// Wait up to `timeout` for `lines` to yield `want`.
+///
+/// Returns whether it came, and every line received, for the failure message.
+fn wait_for_line(lines: &mpsc::Receiver<String>, want: &str, timeout: Duration) -> (bool, String) {
+    let deadline = Instant::now() + timeout;
+    let mut seen = String::new();
+    while let Ok(line) = lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        seen.push_str(&line);
+        if line == want {
+            return (true, seen);
+        }
+    }
+    (false, seen)
+}
+
+/// listen-tcp and connect-tcp each print `dumbpipe path: direct` for a
+/// connection over a direct path.
+#[test]
+fn tcp_connection_prints_direct_path_line() {
+    // a tcp server that reads the client's bytes, answers and closes
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = server.local_addr().unwrap().to_string();
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _addr) = server.accept().unwrap();
+        let mut got = [0u8; b"hello from tcp client".len()];
+        stream.read_exact(&mut got).unwrap();
+        stream.write_all(b"hello from tcp server").unwrap();
+        got
+    });
+
+    let listen_tcp = Arc::new(
+        duct::cmd(
+            dumbpipe_bin(),
+            ["listen-tcp", "--host", &server_addr, "--disable-relays"],
+        )
+        .env_remove("RUST_LOG") // disable tracing
+        .stderr_to_stdout() //
+        .unchecked()
+        .reader()
+        .unwrap(),
+    );
+    let (_header, ticket) = read_listen_ticket(&mut &*listen_tcp);
+    let listen_lines = read_lines_on_thread(listen_tcp.clone());
+
+    let host_port = format!("127.0.0.1:{}", random_port());
+    let connect_tcp = Arc::new(
+        duct::cmd(
+            dumbpipe_bin(),
+            [
+                "connect-tcp",
+                "--addr",
+                &host_port,
+                "--disable-relays",
+                &ticket.to_string(),
+            ],
+        )
+        .env_remove("RUST_LOG") // disable tracing
+        .stderr_to_stdout() //
+        .unchecked()
+        .reader()
+        .unwrap(),
+    );
+    let connect_lines = read_lines_on_thread(connect_tcp.clone());
+
+    // connect-tcp binds its port at start; retry until it is up
+    let mut conn = (0..100)
+        .find_map(|_| {
+            TcpStream::connect(&host_port)
+                .inspect_err(|_| std::thread::sleep(Duration::from_millis(100)))
+                .ok()
+        })
+        .expect("connect-tcp did not bind its port");
+    conn.write_all(b"hello from tcp client").unwrap();
+    conn.flush().unwrap();
+    let mut buf = Vec::new();
+    conn.read_to_end(&mut buf).unwrap();
+
+    // iroh selects the path in the background, so the line may follow the data
+    let path_line = "dumbpipe path: direct\n";
+    let (listen_found, listen_seen) =
+        wait_for_line(&listen_lines, path_line, Duration::from_secs(10));
+    let (connect_found, connect_seen) =
+        wait_for_line(&connect_lines, path_line, Duration::from_secs(10));
+    listen_tcp.kill().unwrap();
+    connect_tcp.kill().unwrap();
+
+    assert_eq!(&buf, b"hello from tcp server");
+    assert_eq!(&server_thread.join().unwrap(), b"hello from tcp client");
+    assert!(
+        listen_found,
+        "listen-tcp printed no direct path line:\n{listen_seen}"
+    );
+    assert!(
+        connect_found,
+        "connect-tcp printed no direct path line:\n{connect_seen}"
+    );
 }
 
 /// Integration test for Unix-domain socket tunneling.

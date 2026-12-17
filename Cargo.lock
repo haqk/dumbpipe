@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "dumbpipe"
-version = "0.40.4-relay.1"
+version = "0.40.4-relay.2"
 dependencies = [
  "clap",
  "data-encoding",

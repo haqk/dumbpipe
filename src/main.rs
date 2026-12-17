@@ -1,5 +1,6 @@
 //! Command line arguments.
 use std::{
+    future::Future,
     io,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs},
     str::FromStr,
@@ -9,7 +10,7 @@ use std::{
 use clap::{Parser, Subcommand};
 use dumbpipe::EndpointTicket;
 use iroh::{
-    endpoint::{presets, Accepting},
+    endpoint::{presets, Accepting, Connection, Path},
     Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
 use n0_error::{bail_any, ensure_any, AnyError, Result, StdResultExt};
@@ -410,6 +411,52 @@ async fn forward_bidi(
     Ok(())
 }
 
+/// The kind of a connection path, as the path line names it: `direct` for an
+/// IP path, `relay` for a path through a relay server.
+fn path_kind(path: &Path<'_>) -> Option<&'static str> {
+    if path.is_ip() {
+        Some("direct")
+    } else if path.is_relay() {
+        Some("relay")
+    } else {
+        None
+    }
+}
+
+/// Print `dumbpipe path: direct` or `dumbpipe path: relay` on stderr when the
+/// connection's selected path is first known and each time its kind changes.
+///
+/// Reads iroh's own record of the selected path, and returns when the
+/// connection closes.
+async fn print_path_lines(connection: &Connection) {
+    let mut paths = connection.paths_stream();
+    let mut printed = None;
+    while let Some(kind) = paths
+        .wait_any(|path| {
+            path.is_selected() && path_kind(path).is_some_and(|kind| Some(kind) != printed)
+        })
+        .await
+        .and_then(|path| path_kind(&path))
+    {
+        eprintln!("dumbpipe path: {kind}");
+        printed = Some(kind);
+    }
+}
+
+/// Run `fut` to completion while printing the connection's path lines.
+///
+/// The path lines stop when `fut` ends, so they hold the connection no longer
+/// than `fut` does.
+async fn with_path_lines<T>(connection: &Connection, fut: impl Future<Output = T>) -> T {
+    select! {
+        out = fut => out,
+        out = async {
+            print_path_lines(connection).await;
+            std::future::pending().await
+        } => out,
+    }
+}
+
 async fn listen_stdio(args: ListenArgs) -> Result<()> {
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
@@ -569,7 +616,11 @@ async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
                 .await
                 .anyerr()?;
         }
-        forward_bidi(tcp_recv, tcp_send, endpoint_recv, endpoint_send).await?;
+        with_path_lines(
+            &connection,
+            forward_bidi(tcp_recv, tcp_send, endpoint_recv, endpoint_send),
+        )
+        .await?;
         Ok::<_, AnyError>(())
     }
     let addr = args.ticket.endpoint_addr();
@@ -654,11 +705,11 @@ async fn listen_tcp(args: ListenTcpArgs) -> Result<()> {
             r.read_exact(&mut buf).await.anyerr()?;
             ensure_any!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
         }
-        let connection = tokio::net::TcpStream::connect(addrs.as_slice())
+        let tcp_stream = tokio::net::TcpStream::connect(addrs.as_slice())
             .await
             .std_context(format!("error connecting to {addrs:?}"))?;
-        let (read, write) = connection.into_split();
-        forward_bidi(read, write, r, s).await?;
+        let (read, write) = tcp_stream.into_split();
+        with_path_lines(&connection, forward_bidi(read, write, r, s)).await?;
         Ok(())
     }
 

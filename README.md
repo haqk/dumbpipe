@@ -204,3 +204,18 @@ IROH_SECRET=<key> dumbpipe listen-tcp --host localhost:22 --relay https://relay.
 `--disable-relays` turns relays off. Endpoints then connect only over direct
 addresses, so both sides must be able to reach each other on the network.
 `--disable-relays` cannot be combined with `--relay`.
+
+## Path lines
+
+For each connection, `listen-tcp` and `connect-tcp` print a line on stderr
+when the connection's path is first known, and again each time it moves
+between direct and relayed:
+
+```
+dumbpipe path: direct
+dumbpipe path: relay
+```
+
+`direct` means the data goes straight between the two machines. `relay` means
+it passes through a relay server. The lines print at every log level, so a
+script can read them from stderr.
