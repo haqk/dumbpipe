@@ -173,3 +173,25 @@ echo request1.bin | dumbpipe connect <ticket> --custom-alpn utf8:/iroh-bytes/2 >
 
 if request1.bin contained a valid request for the `/iroh-bytes/2` protocol, response1.bin will
 now contain the response.
+
+## Custom relays
+
+By default, dumbpipe uses the relay servers run by n0. You can run your own
+[iroh-relay](https://crates.io/crates/iroh-relay) and point dumbpipe at it with
+`--relay`. The flag works with every subcommand and can be repeated. When it is
+given, dumbpipe uses only the listed relays and never contacts the n0 relays.
+It still publishes and looks up endpoint addresses at n0's DNS service,
+`dns.iroh.link`.
+
+```
+dumbpipe listen-tcp --host localhost:22 --relay https://relay.example.com
+dumbpipe connect-tcp --addr 127.0.0.1:2222 --relay https://relay.example.com <ticket>
+```
+
+Give both sides the same `--relay`. The ticket carries the listener's relay URL,
+and the connecting side reaches the listener through that relay when no direct
+path works.
+
+`--disable-relays` turns relays off. Endpoints then connect only over direct
+addresses, so both sides must be able to reach each other on the network.
+`--disable-relays` cannot be combined with `--relay`.
