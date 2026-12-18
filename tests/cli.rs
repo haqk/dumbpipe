@@ -514,6 +514,35 @@ fn generate_ticket_rejects_empty_relay() {
     assert!(output.stdout.is_empty());
 }
 
+/// Start a tcp server on localhost that reads the client's bytes, answers and closes.
+///
+/// Returns its address, and its thread, which yields the bytes it read.
+fn spawn_tcp_answer_server() -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = server.local_addr().unwrap().to_string();
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _addr) = server.accept().unwrap();
+        let mut got = vec![0u8; b"hello from tcp client".len()];
+        stream.read_exact(&mut got).unwrap();
+        stream.write_all(b"hello from tcp server").unwrap();
+        got
+    });
+    (server_addr, server_thread)
+}
+
+/// Connect to the port connect-tcp listens on.
+///
+/// connect-tcp binds its port at start; retry until it is up.
+fn connect_to_connect_tcp(host_port: &str) -> TcpStream {
+    (0..100)
+        .find_map(|_| {
+            TcpStream::connect(host_port)
+                .inspect_err(|_| std::thread::sleep(Duration::from_millis(100)))
+                .ok()
+        })
+        .expect("connect-tcp did not bind its port")
+}
+
 /// A ticket from generate-ticket with `--relay` reaches a listen-tcp started
 /// with the same secret and relay, and bytes pass both ways.
 #[test]
@@ -522,16 +551,7 @@ fn generated_ticket_reaches_listen_tcp_through_relay() {
     let relay_url = relay.url.to_string();
     let (_secret, secret_hex) = random_secret();
 
-    // a tcp server that reads the client's bytes, answers and closes
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let server_addr = server.local_addr().unwrap().to_string();
-    let server_thread = std::thread::spawn(move || {
-        let (mut stream, _addr) = server.accept().unwrap();
-        let mut got = [0u8; b"hello from tcp client".len()];
-        stream.read_exact(&mut got).unwrap();
-        stream.write_all(b"hello from tcp server").unwrap();
-        got
-    });
+    let (server_addr, server_thread) = spawn_tcp_answer_server();
 
     let mut listen_tcp = duct::cmd(
         dumbpipe_bin(),
@@ -567,14 +587,7 @@ fn generated_ticket_reaches_listen_tcp_through_relay() {
     .reader()
     .unwrap();
 
-    // connect-tcp binds its port at start; retry until it is up
-    let mut conn = (0..100)
-        .find_map(|_| {
-            TcpStream::connect(&host_port)
-                .inspect_err(|_| std::thread::sleep(Duration::from_millis(100)))
-                .ok()
-        })
-        .expect("connect-tcp did not bind its port");
+    let mut conn = connect_to_connect_tcp(&host_port);
     conn.write_all(b"hello from tcp client").unwrap();
     conn.flush().unwrap();
     let mut buf = Vec::new();
@@ -661,16 +674,7 @@ fn wait_for_line(lines: &mpsc::Receiver<String>, want: &str, timeout: Duration) 
 /// connection over a direct path.
 #[test]
 fn tcp_connection_prints_direct_path_line() {
-    // a tcp server that reads the client's bytes, answers and closes
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let server_addr = server.local_addr().unwrap().to_string();
-    let server_thread = std::thread::spawn(move || {
-        let (mut stream, _addr) = server.accept().unwrap();
-        let mut got = [0u8; b"hello from tcp client".len()];
-        stream.read_exact(&mut got).unwrap();
-        stream.write_all(b"hello from tcp server").unwrap();
-        got
-    });
+    let (server_addr, server_thread) = spawn_tcp_answer_server();
 
     let listen_tcp = Arc::new(
         duct::cmd(
@@ -706,14 +710,7 @@ fn tcp_connection_prints_direct_path_line() {
     );
     let connect_lines = read_lines_on_thread(connect_tcp.clone());
 
-    // connect-tcp binds its port at start; retry until it is up
-    let mut conn = (0..100)
-        .find_map(|_| {
-            TcpStream::connect(&host_port)
-                .inspect_err(|_| std::thread::sleep(Duration::from_millis(100)))
-                .ok()
-        })
-        .expect("connect-tcp did not bind its port");
+    let mut conn = connect_to_connect_tcp(&host_port);
     conn.write_all(b"hello from tcp client").unwrap();
     conn.flush().unwrap();
     let mut buf = Vec::new();
@@ -737,6 +734,148 @@ fn tcp_connection_prints_direct_path_line() {
     assert!(
         connect_found,
         "connect-tcp printed no direct path line:\n{connect_seen}"
+    );
+}
+
+/// An in-process endpoint whose only transport is the given relay, so each
+/// connection it makes or takes has no direct path, as iroh's own
+/// relay-only tests set up with `clear_ip_transports`.
+fn relay_only_endpoint(rt: &tokio::runtime::Runtime, relay_url: &iroh::RelayUrl) -> iroh::Endpoint {
+    rt.block_on(async {
+        let relay_map = [iroh::RelayConfig::from(relay_url.clone())]
+            .into_iter()
+            .collect::<iroh::RelayMap>();
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Custom(relay_map))
+            .clear_ip_transports()
+            .alpns(vec![dumbpipe::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), endpoint.online())
+            .await
+            .expect("the relay-only endpoint did not connect to the local relay");
+        endpoint
+    })
+}
+
+/// listen-tcp and connect-tcp each print `dumbpipe path: relay` for a
+/// connection that can only pass through a relay.
+///
+/// The tcp session runs from connect-tcp to a relay-only endpoint in the test,
+/// which carries it on to listen-tcp, so neither connection has a direct path.
+#[test]
+fn tcp_connection_prints_relay_path_line() {
+    let relay = LocalRelay::spawn();
+    let relay_url = relay.url.to_string();
+    let (_secret, secret_hex) = random_secret();
+
+    let (server_addr, server_thread) = spawn_tcp_answer_server();
+
+    let listen_tcp = Arc::new(
+        duct::cmd(
+            dumbpipe_bin(),
+            ["listen-tcp", "--host", &server_addr, "--relay", &relay_url],
+        )
+        .env_remove("RUST_LOG") // disable tracing
+        .env("IROH_SECRET", &secret_hex)
+        .stderr_to_stdout() //
+        .unchecked()
+        .reader()
+        .unwrap(),
+    );
+    let (_header, _ticket) = read_listen_ticket(&mut &*listen_tcp);
+    let listen_lines = read_lines_on_thread(listen_tcp.clone());
+    let listen_ticket = generate_ticket(&secret_hex, &["--relay", &relay_url]);
+
+    // the relay-only endpoint takes connect-tcp's stream and carries it on to
+    // listen-tcp, as connect-tcp and listen-tcp would with each other
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let bridge_endpoint = relay_only_endpoint(&rt, &relay.url);
+    let bridge_ticket = EndpointTicket::new(bridge_endpoint.addr());
+    let bridge = rt.spawn({
+        let endpoint = bridge_endpoint.clone();
+        async move {
+            let from_connect = endpoint
+                .accept()
+                .await
+                .expect("the endpoint closed before connect-tcp connected")
+                .accept()
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut to_client, mut from_client) = from_connect.accept_bi().await.unwrap();
+            let mut handshake = [0u8; dumbpipe::HANDSHAKE.len()];
+            from_client.read_exact(&mut handshake).await.unwrap();
+            assert_eq!(handshake, dumbpipe::HANDSHAKE);
+
+            let to_listen = endpoint
+                .connect(listen_ticket.endpoint_addr().clone(), dumbpipe::ALPN)
+                .await
+                .unwrap();
+            let (mut to_server, mut from_server) = to_listen.open_bi().await.unwrap();
+            to_server.write_all(&dumbpipe::HANDSHAKE).await.unwrap();
+            // the client keeps its side open, so this copy runs until the test ends
+            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+            tokio::io::copy(&mut from_server, &mut to_client)
+                .await
+                .unwrap();
+            to_client.finish().unwrap();
+            to_client.stopped().await.unwrap();
+            // hand back the connections, so they stay open while the test reads the path lines
+            (from_connect, to_listen)
+        }
+    });
+
+    let host_port = format!("127.0.0.1:{}", random_port());
+    let connect_tcp = Arc::new(
+        duct::cmd(
+            dumbpipe_bin(),
+            [
+                "connect-tcp",
+                "--addr",
+                &host_port,
+                "--relay",
+                &relay_url,
+                &bridge_ticket.to_string(),
+            ],
+        )
+        .env_remove("RUST_LOG") // disable tracing
+        .stderr_to_stdout() //
+        .unchecked()
+        .reader()
+        .unwrap(),
+    );
+    let connect_lines = read_lines_on_thread(connect_tcp.clone());
+
+    let mut conn = connect_to_connect_tcp(&host_port);
+    conn.write_all(b"hello from tcp client").unwrap();
+    conn.flush().unwrap();
+    let mut buf = Vec::new();
+    conn.read_to_end(&mut buf).unwrap();
+    let _connections = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), bridge).await })
+        .expect("the relay-only endpoint did not carry the session")
+        .unwrap();
+
+    let path_line = "dumbpipe path: relay\n";
+    let (listen_found, listen_seen) =
+        wait_for_line(&listen_lines, path_line, Duration::from_secs(10));
+    let (connect_found, connect_seen) =
+        wait_for_line(&connect_lines, path_line, Duration::from_secs(10));
+    listen_tcp.kill().unwrap();
+    connect_tcp.kill().unwrap();
+    rt.block_on(bridge_endpoint.close());
+
+    assert_eq!(&buf, b"hello from tcp server");
+    assert_eq!(&server_thread.join().unwrap(), b"hello from tcp client");
+    assert!(
+        listen_found,
+        "listen-tcp printed no relay path line:\n{listen_seen}"
+    );
+    assert!(
+        connect_found,
+        "connect-tcp printed no relay path line:\n{connect_seen}"
     );
 }
 

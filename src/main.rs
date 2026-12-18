@@ -149,6 +149,9 @@ pub struct CommonArgs {
 
     /// Disable all relay usage.
     ///
+    /// With it, dumbpipe still publishes to and looks up addresses at the n0
+    /// dns server. To contact no n0 server, use `--relay` with your own relay.
+    ///
     /// Will fail if used together with a `--relay` flag.
     #[clap(long)]
     pub disable_relays: bool,

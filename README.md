@@ -203,6 +203,8 @@ IROH_SECRET=<key> dumbpipe listen-tcp --host localhost:22 --relay https://relay.
 
 `--disable-relays` turns relays off. Endpoints then connect only over direct
 addresses, so both sides must be able to reach each other on the network.
+dumbpipe still publishes to and looks up endpoint addresses at n0's DNS
+service. To contact no n0 server, use `--relay` with your own relay.
 `--disable-relays` cannot be combined with `--relay`.
 
 ## Path lines
